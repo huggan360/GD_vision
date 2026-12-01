@@ -6,8 +6,12 @@ from torchvision.transforms import InterpolationMode
 
 from utilities.preprocessing import PrepareViTImage
 
-ARCHITECTURE = "vit_small_patch16_224"
-PRETRAINED = "vit_small_patch16_224.augreg_in21k_ft_in1k"
+ARCHITECTURE = "vit_small_patch16_224"  # Standard. main_next.py tränar nextvit_small.
+# Förtränade vikter (timm) för varje modell vi kan träna.
+PRETRAINED = {
+    "vit_small_patch16_224": "vit_small_patch16_224.augreg_in21k_ft_in1k",
+    "nextvit_small": "nextvit_small.bd_ssld_6m_in1k",  # Next-ViT-S, Li et al. (2022), https://arxiv.org/abs/2207.05501
+}
 IMAGE_SIZE = 224
 MEAN = (0.5, 0.5, 0.5)
 STD = (0.5, 0.5, 0.5)
@@ -30,14 +34,14 @@ def image_transform():
 
 
 # Build the classifier
-def build_classifier(number_of_classes, pretrained=True, cache_dir=None):
-    """Keep the pretrained ViT body and replace its final category layer."""
+def build_classifier(number_of_classes, pretrained=True, cache_dir=None, architecture=ARCHITECTURE):
+    """Keep the pretrained body and replace its final category layer."""
     import timm
 
     if number_of_classes < 2:
         raise ValueError("Provide at least two product categories.")
     cache_dir = cache_dir or Path(__file__).resolve().parents[1] / "models/pretrained"
-    return timm.create_model(PRETRAINED, pretrained=pretrained, num_classes=number_of_classes, cache_dir=cache_dir)
+    return timm.create_model(PRETRAINED[architecture], pretrained=pretrained, num_classes=number_of_classes, cache_dir=cache_dir)
 
 
 def head_parameters(model):
@@ -49,8 +53,8 @@ def head_parameters(model):
 def read_checkpoint(path):
     """Read our classifier format without unpickling arbitrary Python objects."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    if checkpoint.get("architecture") != ARCHITECTURE or checkpoint.get("format_version") != 2:
-        raise ValueError("Expected a ViT-Small/16 training checkpoint, format version 2.")
+    if checkpoint.get("architecture") not in PRETRAINED or checkpoint.get("format_version") != 2:
+        raise ValueError(f"Expected a training checkpoint for one of {list(PRETRAINED)}, format version 2.")
     classes = checkpoint["classes"]
     if len(classes) < 2 or len(set(classes)) != len(classes):
         raise ValueError("Checkpoint has invalid category names.")
@@ -60,7 +64,7 @@ def read_checkpoint(path):
 def load_classifier(path, device):
     """Load a trained model with the exact label order used in training."""
     checkpoint = read_checkpoint(path)
-    model = build_classifier(len(checkpoint["classes"]), pretrained=False)
+    model = build_classifier(len(checkpoint["classes"]), pretrained=False, architecture=checkpoint["architecture"])
     model.load_state_dict(checkpoint["model"])
     return model.to(device).eval(), checkpoint["classes"]
 
