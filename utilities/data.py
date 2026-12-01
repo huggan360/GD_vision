@@ -1,60 +1,90 @@
-# READ CLASSIFICATION DATA WITH A FIXED CATEGORY ORDER
-from collections import Counter
+# READ THE FRIDGE PRODUCT DATASET (data/fridge_products/annotations.csv, built by prepare_data.py)
 import csv
+import random
+from collections import Counter
 from pathlib import Path
 
-import torch
+import cv2
+import numpy as np
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import Dataset
+from torchvision import transforms
+from torchvision.transforms import InterpolationMode
 
-from utilities.model import image_transform
+from utilities.model import IMAGE_SIZE, MEAN, STD, SquarePad
+from utilities.preprocessing import PrepareViTImage
 
-class CompleteDataset(Dataset):
-    """Read images and product names directly from complete_dataset/annotations.csv."""
 
-    def __init__(self, root, label_column="product_name", classes=None, split=None):
-        self.root = Path(root)
-        with (self.root / "annotations.csv").open(newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            required = {"image", label_column} | ({"split"} if split else set())
-            if not required.issubset(reader.fieldnames or []):
-                raise ValueError(f"annotations.csv needs columns: {sorted(required)}")
-            rows = [row for row in reader if split is None or row["split"] == split]
-        if not rows:
-            raise ValueError("No images found in annotations.csv for this split.")
-        names = [row[label_column].strip() for row in rows]
-        if not all(names):
-            raise ValueError(f"Every image needs a nonempty {label_column}.")
-        self.classes = list(classes) if classes is not None else sorted(set(names))
-        indices = {name: index for index, name in enumerate(self.classes)}
-        unknown = set(names) - set(indices)
-        if unknown:
-            raise ValueError(f"Labels absent from the trained model: {sorted(unknown)[:5]}")
-        self.samples = [(self.root / row["image"], indices[name]) for row, name in zip(rows, names)]
-        for path, _ in self.samples:
-            if not path.is_file():
-                raise ValueError(f"Missing product image: {path}")
-        self.transform = image_transform()
+def read_annotations(path, split=None):
+    """Rows of annotations.csv, optionally one split ("train" or "test")."""
+    with Path(path).open(newline="", encoding="utf-8") as handle:
+        rows = [row for row in csv.DictReader(handle) if split is None or row["split"] == split]
+    if not rows:
+        raise ValueError(f"No images in {path} for split {split}.")
+    return rows
 
+
+class FridgeDataset(Dataset):
+    """Images and their category index. Paths in annotations.csv are relative to the GD_vision folder."""
+
+    def __init__(self, rows, classes, root, transform):
+        index = {name: i for i, name in enumerate(classes)}
+        self.samples = [(Path(root) / row["image"], index[row["category"]]) for row in rows]
+        self.transform = transform
 
     def __len__(self):
         return len(self.samples)
 
-    def __getitem__(self, index):
-        path, label = self.samples[index]
+    def __getitem__(self, i):
+        path, label = self.samples[i]
         with Image.open(path) as image:
             return self.transform(image.convert("RGB")), label
 
 
-# Batch loading
-def make_loader(dataset, batch_size, workers, training=False, balanced=False, seed=42):
-    """Build batches, optionally showing rare categories more often."""
-    if batch_size < 1 or workers < 0:
-        raise ValueError("Batch size must be positive and workers non-negative.")
-    generator = torch.Generator().manual_seed(seed)
-    sampler = None
-    if balanced:
-        counts = Counter(label for _, label in dataset.samples)
-        weights = [1.0 / counts[label] for _, label in dataset.samples]
-        sampler = WeightedRandomSampler(weights, len(weights), generator=generator)
-    return DataLoader(dataset, batch_size=batch_size, num_workers=workers, shuffle=training and sampler is None, sampler=sampler, generator=generator, pin_memory=torch.cuda.is_available(),)
+def balanced_weights(rows, real_weight):
+    """Lika stor chans för varje kategori. Inom kategorin väger riktiga kylkamerautklipp mer än katalogbilder."""
+    factor = [real_weight if row["source"] == "real" else 1.0 for row in rows]
+    totals = Counter()
+    for row, weight in zip(rows, factor):
+        totals[row["category"]] += weight
+    return [weight / totals[row["category"]] for row, weight in zip(rows, factor)]
+
+
+class MotionBlur:
+    """Rörelseoskärpa i slumpad riktning, som när produkten rör sig framför kameran."""
+
+    def __call__(self, image):
+        if random.random() > 0.35:
+            return image
+        length = random.choice([3, 5, 7, 9, 13])
+        kernel = np.zeros((length, length), np.float32)
+        angle = np.radians(random.uniform(0, 180))
+        center = (length - 1) / 2
+        for t in np.linspace(-center, center, length * 2):
+            kernel[int(round(center + t * np.sin(angle))), int(round(center + t * np.cos(angle)))] = 1
+        # Pillow klarar bara 3x3- och 5x5-kärnor, så OpenCV gör filtreringen.
+        return Image.fromarray(cv2.filter2D(np.asarray(image), -1, kernel / kernel.sum()))
+
+
+class LowResolution:
+    """Små produkter långt bort: skala ner och upp igen."""
+
+    def __call__(self, image):
+        if random.random() > 0.3:
+            return image
+        factor = random.uniform(0.25, 0.6)
+        small = image.resize((max(8, int(image.width * factor)), max(8, int(image.height * factor))), Image.BILINEAR)
+        return small.resize(image.size, Image.BILINEAR)
+
+
+def training_transform():
+    """Samma förberedelse som på Pi:n (PrepareViTImage + kvadrat) plus kameraeffekter och slumpad beskärning."""
+    return transforms.Compose([
+        PrepareViTImage(), MotionBlur(), LowResolution(), SquarePad(),
+        transforms.RandomResizedCrop(IMAGE_SIZE, scale=(0.55, 1.0), ratio=(0.75, 1.33), interpolation=InterpolationMode.BILINEAR),
+        transforms.RandomRotation(15, fill=127),
+        transforms.ColorJitter(brightness=0.35, contrast=0.3, saturation=0.3, hue=0.03),
+        transforms.RandomGrayscale(0.05),
+        transforms.ToTensor(), transforms.Normalize(MEAN, STD),
+        transforms.RandomErasing(p=0.3, scale=(0.02, 0.2)),
+    ])

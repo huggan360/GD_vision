@@ -1,4 +1,12 @@
-"""Run from this repo: python compile/export.py. Copy the resulting vit.pth into GD_software/vit/."""
+"""Run from this repo: python compile/export.py. Copy the resulting vit.pth into GD_software/vit/.
+
+Exportera med samma torch-version som på Pi:n (2.6). En nyare torch skriver in operationer som Pi:ns libtorch
+inte känner till (t.ex. aten::_upsample_lanczos2d_aa) och då går modellen inte att läsa på Pi:n. En separat miljö:
+    python -m venv ~/.cache/gd_vit_export/uvtool && ~/.cache/gd_vit_export/uvtool/bin/pip install uv
+    ~/.cache/gd_vit_export/uvtool/bin/uv python install 3.12 && ~/.cache/gd_vit_export/uvtool/bin/uv venv --python 3.12 ~/.cache/gd_vit_export/venv
+    VIRTUAL_ENV=~/.cache/gd_vit_export/venv ~/.cache/gd_vit_export/uvtool/bin/uv pip install torch==2.6.0 torchvision==0.21.0 "timm>=1.0,<2" pillow numpy --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+    ~/.cache/gd_vit_export/venv/bin/python compile/export.py
+"""
 import json
 import sys
 from pathlib import Path
@@ -11,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from utilities.model import load_classifier
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECKPOINT = ROOT / "models/grocery-test/best.pth"
+CHECKPOINT = ROOT / "models/fridge-categories/last.pth"
 OUTPUT = CHECKPOINT.parent / "vit.pth"
 
 

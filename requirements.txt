@@ -4,3 +4,6 @@ timm>=1.0,<2
 Pillow>=11,<13
 numpy>=1.26,<3
 matplotlib>=3.8,<4
+opencv-python>=4.10,<6
+beautifulsoup4>=4.12,<5
+ultralytics>=8.4,<9  # Bara för video_demo.py (YOLO från GD_tracking).
