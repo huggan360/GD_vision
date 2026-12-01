@@ -18,6 +18,21 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "compile/build"
 OUTPUT = ROOT / "models/fridge-categories-nextvit"
 NUMBER_OF_CLASSES = 171
+FINETUNE = False  # Hailos recept tränar om kvantiseringen lite (bättre träffsäkerhet) men det tar lång tid utan GPU.
+
+# Hailos eget recept för Next-ViT-S (hailo_model_zoo, cfg/alls/generic/nextvit_small.alls) med vår normalisering.
+# Viktigast: additionerna slås inte ihop och räknas med 16 bitar, och kompilatorn gör inga egna omformningar.
+MODEL_SCRIPT = f"""
+normalization1 = normalization([127.5, 127.5, 127.5], [127.5, 127.5, 127.5])
+model_optimization_config(calibration, batch_size=16, calibset_size=1024)
+model_optimization_config(globals, multiproc_policy=disabled)
+pre_quantization_optimization(ew_add_fusing, policy=disabled)
+pre_quantization_optimization(matmul_correction, layers={{matmul*}}, correction_type=zp_comp_block)
+quantization_param({{ew_add*}}, precision_mode=a16_w16)
+post_quantization_optimization(finetune, policy={"enabled" if FINETUNE else "disabled"}, batch_size=4)
+model_optimization_flavor(optimization_level=0, compression_level=0)
+allocator_param(enable_auto_spatial_reshapes=False, enable_auto_spatial_collapse=False)
+"""
 
 
 def accuracy(runner, context, images, test):
@@ -38,18 +53,17 @@ if __name__ == "__main__":
     runner = ClientRunner(hw_arch="hailo8")
     runner.translate_onnx_model(str(BUILD / "nextvit_small_simple.onnx"), "gd_nextvit_small")
     # Bilden kommer som 0-255. (x - 127.5) / 127.5 är samma som Normalize(0.5, 0.5) i träningen.
-    runner.load_model_script("normalization1 = normalization([127.5, 127.5, 127.5], [127.5, 127.5, 127.5])\n"
-                             "model_optimization_flavor(optimization_level=0)\n")
-
-    test = json.loads((BUILD / "test.json").read_text())
-    images = np.load(BUILD / "test.npy").astype(np.float32)
-    before = accuracy(runner, InferenceContext.SDK_NATIVE, images, test)
-
+    runner.load_model_script(MODEL_SCRIPT)
     runner.optimize(np.load(BUILD / "calibration.npy").astype(np.float32))
     runner.save_har(str(BUILD / "nextvit_small_quantized.har"))
+
+    # Träffsäkerhet i Hailos emulator: med flyttal (inklusive normaliseringen) och med 8/16 bitar som på Hailo.
+    test = json.loads((BUILD / "test.json").read_text())
+    images = np.load(BUILD / "test.npy").astype(np.float32)
+    before = accuracy(runner, InferenceContext.SDK_FP_OPTIMIZED, images, test)
     after = accuracy(runner, InferenceContext.SDK_QUANTIZED, images, test)
     print(f"Flyttal: rätt kategori {before[0]:.0%}, rätt grupp {before[1]:.0%}")
-    print(f"8 bitar (Hailo): rätt kategori {after[0]:.0%}, rätt grupp {after[1]:.0%}", flush=True)
+    print(f"Kvantiserad (Hailo): rätt kategori {after[0]:.0%}, rätt grupp {after[1]:.0%}", flush=True)
 
     (OUTPUT / "nextvit_small.hef").write_bytes(runner.compile())
     (OUTPUT / "hailo_accuracy.json").write_text(json.dumps({"float": before, "quantized": after}))
